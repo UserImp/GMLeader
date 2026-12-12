@@ -479,7 +479,89 @@ const MAX_RANK_8=8;
 const MAX_RANK_9=3;
 const MAX_WRITTEN_WARNS=3;
 const STORAGE_KEY='leaders_tracker_v4';
-let cards=JSON.parse(localStorage.getItem(STORAGE_KEY))||[];
+const STORAGE_BACKUP_KEY=STORAGE_KEY+'_last_good';
+const STORAGE_RECOVERY_KEY=STORAGE_KEY+'_recovery_raw';
+let storageRecoveryNotice='';
+function isValidDateString(value){
+ if(typeof value!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(value))return false;
+ const [y,m,d]=value.split('-').map(Number);
+ const dt=new Date(Date.UTC(y,m-1,d));
+ return dt.getUTCFullYear()===y&&dt.getUTCMonth()===m-1&&dt.getUTCDate()===d;
+}
+function isValidTimeString(value){return typeof value==='string'&&/^([01]\d|2[0-3]):[0-5]\d$/.test(value)}
+function validateCardsData(value){
+ if(!Array.isArray(value))return{ok:false,reason:'Ожидался список карточек.'};
+ const knownOrgIds=new Set(ORGANIZATIONS.map(o=>o.id));
+ const seen=new Set();
+ for(let i=0;i<value.length;i++){
+  const c=value[i];
+  if(!c||typeof c!=='object'||Array.isArray(c))return{ok:false,reason:`Карточка №${i+1} имеет неверный формат.`};
+  if(typeof c.orgId!=='string'||!knownOrgIds.has(c.orgId))return{ok:false,reason:`У карточки №${i+1} неизвестная организация.`};
+  if(seen.has(c.orgId))return{ok:false,reason:`Организация в карточке №${i+1} повторяется.`};
+  seen.add(c.orgId);
+  if(c.startDate!==undefined&&c.startDate!==''&&!isValidDateString(c.startDate))return{ok:false,reason:`В карточке №${i+1} неверная дата назначения.`};
+  if(c.startTime!==undefined&&!isValidTimeString(c.startTime))return{ok:false,reason:`В карточке №${i+1} неверное время назначения.`};
+  if(c.termStarts!==undefined){
+   if(!Array.isArray(c.termStarts)||c.termStarts.length>2)return{ok:false,reason:`В карточке №${i+1} неверная история сроков.`};
+   for(const t of c.termStarts){if(!t||typeof t!=='object'||!isValidDateString(t.date)|| (t.time!==undefined&&!isValidTimeString(t.time)))return{ok:false,reason:`В карточке №${i+1} повреждена запись перехода.`};}
+  }
+  for(const key of ['seniors','members']){
+   if(c[key]!==undefined&&(!Array.isArray(c[key])||c[key].some(person=>!person||typeof person!=='object'||Array.isArray(person))))return{ok:false,reason:`В карточке №${i+1} повреждён список «${key}».`};
+  }
+  if(c.dayOffDates!==undefined&&(!Array.isArray(c.dayOffDates)||c.dayOffDates.some(d=>!isValidDateString(d))))return{ok:false,reason:`В карточке №${i+1} повреждены отгулы.`};
+  if(c.dayOffsByTerm!==undefined){
+   if(!c.dayOffsByTerm||typeof c.dayOffsByTerm!=='object'||Array.isArray(c.dayOffsByTerm))return{ok:false,reason:`В карточке №${i+1} неверная история отгулов.`};
+   for(const dates of Object.values(c.dayOffsByTerm)){if(!Array.isArray(dates)||dates.length>5||dates.some(d=>!isValidDateString(d)))return{ok:false,reason:`В карточке №${i+1} повреждены даты отгулов.`};}
+  }
+  if(c.extraFreezes!==undefined&&(!c.extraFreezes||typeof c.extraFreezes!=='object'||Array.isArray(c.extraFreezes)))return{ok:false,reason:`В карточке №${i+1} повреждены данные морозов.`};
+  if(c.termTransition!==undefined&&c.termTransition!==null){const t=c.termTransition;if(!t||typeof t!=='object'||![1,2].includes(t.term)||!isValidDateString(t.date)||!isValidTimeString(t.time))return{ok:false,reason:`В карточке №${i+1} повреждено расписание перехода.`};}
+ }
+ return{ok:true};
+}
+function readStoredCards(raw){
+ try{const parsed=JSON.parse(raw);return validateCardsData(parsed).ok?parsed:null;}catch(_){return null;}
+}
+function loadInitialCards(){
+ try{
+  const raw=localStorage.getItem(STORAGE_KEY);
+  if(raw===null){
+   const backupRaw=localStorage.getItem(STORAGE_BACKUP_KEY);
+   const backup=backupRaw?readStoredCards(backupRaw):null;
+   if(backup){
+    try{localStorage.setItem(STORAGE_KEY,backupRaw);}catch(_){ }
+    storageRecoveryNotice='⚠️ Основное сохранение отсутствует. Загружена последняя исправная резервная копия. Перед дальнейшей работой экспортируй её.';
+    return backup;
+   }
+   return[];
+  }
+  const parsed=readStoredCards(raw);
+  if(parsed){
+   if(!localStorage.getItem(STORAGE_BACKUP_KEY))localStorage.setItem(STORAGE_BACKUP_KEY,raw);
+   return parsed;
+  }
+  try{localStorage.setItem(STORAGE_RECOVERY_KEY,raw)}catch(_){ }
+  const backupRaw=localStorage.getItem(STORAGE_BACKUP_KEY);
+  const backup=backupRaw?readStoredCards(backupRaw):null;
+  if(backup){storageRecoveryNotice='⚠️ Основное сохранение повреждено. Загружена последняя исправная резервная копия. Перед дальнейшей работой экспортируй её.';return backup;}
+  storageRecoveryNotice='⚠️ Не удалось прочитать сохранённые данные. Исходная запись сохранена отдельно для восстановления; пока не очищай данные браузера.';
+  return[];
+ }catch(_){storageRecoveryNotice='⚠️ Браузер не разрешил доступ к локальному хранилищу. Изменения могут не сохраниться.';return[];}
+}
+function persistCardsSafely(nextCards){
+ const validation=validateCardsData(nextCards);
+ if(!validation.ok){storageRecoveryNotice='⚠️ Сохранение остановлено: '+validation.reason;return false;}
+ try{
+  const serialized=JSON.stringify(nextCards);
+  const currentRaw=localStorage.getItem(STORAGE_KEY);
+  if(currentRaw&&readStoredCards(currentRaw))localStorage.setItem(STORAGE_BACKUP_KEY,currentRaw);
+  localStorage.setItem(STORAGE_KEY,serialized);
+  if(localStorage.getItem(STORAGE_KEY)!==serialized)throw new Error('Storage verification failed');
+  try{localStorage.setItem(STORAGE_BACKUP_KEY,serialized)}catch(_){ }
+  storageRecoveryNotice='';
+  return true;
+ }catch(_){storageRecoveryNotice='⚠️ Не удалось сохранить данные. Возможно, в хранилище браузера недостаточно места или доступ ограничен. Экспортируй резервную копию.';return false;}
+}
+let cards=loadInitialCards();
 let currentAction=null;
 let pendingDelete=null;
 let pendingFreezeOrgId=null;
@@ -562,7 +644,7 @@ const exportBackupBtn=document.getElementById('exportBackupBtn');
 const importBackupBtn=document.getElementById('importBackupBtn');
 const backupStatusMsg=document.getElementById('backupStatusMsg');
 const cardsContainer=document.getElementById('cardsContainer');
-function save(){localStorage.setItem(STORAGE_KEY,JSON.stringify(cards))}
+function save(){return persistCardsSafely(cards)}
 function getSeniorCounts(card){
 const list=card.seniors||[];
 return{
@@ -1325,13 +1407,16 @@ termScheduleSave.addEventListener('click',()=>{
 faqBtn.addEventListener('click',()=>{
 renderFaq();
 backupDataField.value='';
-backupStatusMsg.textContent='';
+backupStatusMsg.textContent=storageRecoveryNotice;
+if(storageRecoveryNotice)backupStatusMsg.className='backup-msg err';
 faqBackdrop.classList.add('open');
 });
 faqClose.addEventListener('click',closeFaq);
 faqOk.addEventListener('click',closeFaq);
 faqBackdrop.addEventListener('click',e=>{if(e.target===faqBackdrop)closeFaq()});
 exportBackupBtn.addEventListener('click',()=>{
+const validation=validateCardsData(cards);
+if(!validation.ok){backupStatusMsg.className='backup-msg err';backupStatusMsg.textContent='✕ Экспорт остановлен: '+validation.reason;return;}
 const jsonStr=JSON.stringify(cards);
 const encoded=btoa(unescape(encodeURIComponent(jsonStr)));
 backupDataField.value=encoded;
@@ -1359,15 +1444,17 @@ if(!raw.startsWith('[')){
 decoded=decodeURIComponent(escape(atob(raw)));
 }
 const parsed=JSON.parse(decoded);
-if(!Array.isArray(parsed))throw new Error('Invalid format');
+const validation=validateCardsData(parsed);
+if(!validation.ok)throw new Error(validation.reason);
+if(!confirm('Импорт заменит текущие карточки. Перед заменой будет сохранена последняя исправная копия. Продолжить?'))return;
+if(!persistCardsSafely(parsed))throw new Error(storageRecoveryNotice||'Не удалось сохранить импортированные данные.');
 cards=parsed;
-save();
 render();
 backupStatusMsg.className='backup-msg ok';
-backupStatusMsg.textContent='✓ Настройки успешно загружены и применены!';
+backupStatusMsg.textContent='✓ Копия проверена, сохранена и успешно загружена!';
 }catch(err){
 backupStatusMsg.className='backup-msg err';
-backupStatusMsg.textContent='✕ Ошибка: повреждённый или неверный код копии.';
+backupStatusMsg.textContent='✕ Импорт отменён: '+(err&&err.message?err.message:'повреждённый или неверный код копии.');
 }
 });
 cardsContainer.addEventListener('input',e=>{
